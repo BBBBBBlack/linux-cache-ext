@@ -88,6 +88,9 @@ struct valid_folios_set* init_valid_folios_set(int node, uint64_t num_buckets);
 void free_valid_folios_set(struct valid_folios_set *valid_folios_set);
 void valid_folios_add(struct folio *folio);
 void valid_folios_del(struct folio *folio);
+void valid_folios_del_begin(struct folio *folio,
+			  struct cache_ext_delete_ctx *ctx);
+void valid_folios_del_finish(struct cache_ext_delete_ctx *ctx);
 bool valid_folios_exists(struct valid_folios_set *valid_folios_set, struct folio *folio);
 bool valid_folios_exists_unlocked(struct valid_folios_set *valid_folios_set, struct folio *folio);
 struct valid_folios_set * lruvec_to_valid_folios_set(struct lruvec *lruvec);

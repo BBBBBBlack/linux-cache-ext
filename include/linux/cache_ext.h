@@ -134,6 +134,16 @@ struct cache_ext_list_node
   u64 ready_generation;
 };
 
+/* Stack-only synchronous deletion transaction. A non-NULL node means begin
+ * owns an RCU read lock which finish must release on the SAME thread.
+ * Keep the native folio ownership and memcg charge until finish returns;
+ * do not pass this context to a worker or across a sleeping callback.
+ */
+struct cache_ext_delete_ctx {
+  struct cache_ext_list_node *node;
+  struct cache_ext_ds_registry *registry;
+};
+
 #define CACHE_EXT_NODE_REMOVED BIT(0)
 #define CACHE_EXT_NODE_FREED   BIT(1)
 #define CACHE_EXT_NODE_RECLAIM_DEFERRED BIT(2)
@@ -262,8 +272,21 @@ u64 bpf_cache_ext_ds_registry_new_list(struct mem_cgroup* memcg);
  */
 struct cache_ext_list_node* cache_ext_list_node_alloc(struct folio* folio);
 void cache_ext_list_node_free(struct cache_ext_list_node* node);
+/* Non-NULL node already marked removed, with ready_generation cleared.
+ * Caller must keep the node alive (e.g. RCU) against concurrent final unpin
+ * or teardown. This only attempts final release; it does not unlink the node.
+ */
+void cache_ext_list_node_free_removed(struct cache_ext_list_node* node);
 bool cache_ext_list_node_try_pin(struct cache_ext_list_node* node);
 void cache_ext_list_node_unpin(struct cache_ext_list_node* node);
+/* Kernel reclaim only: consume exactly one successful try_pin after validating
+ * the node/folio pair and successfully removing that folio from the native LRU.
+ * Transfer its folio reference to reclaim; release ONLY the node pin, including
+ * final removed-node arbitration. Non-NULL node required; no node access after
+ * this call. Isolation failure must use ordinary unpin. Not a BPF kfunc and
+ * not an interface for releasing migration's node-only reservation.
+ */
+void cache_ext_list_node_unpin_for_reclaim(struct cache_ext_list_node* node);
 
 /* Stack-only transaction. The reservation pins the NODE, not the source
  * folio: an extra folio reference would make native migration fail its
@@ -291,6 +314,8 @@ void cache_ext_ghost_fifo_retire(struct cache_ext_ghost_fifo *ghost);
 int bpf_cache_ext_ghost_fifo_init(struct mem_cgroup *memcg, u32 capacity);
 int bpf_cache_ext_ghost_fifo_record(struct folio *folio, u64 generation, u64 key0, u64 key1);
 int bpf_cache_ext_ghost_fifo_consume(struct folio *folio, u64 generation, u64 key0, u64 key1);
+int bpf_cache_ext_ghost_fifo_consume_folio(struct folio *folio, u64 generation);
+int bpf_cache_ext_ghost_fifo_record_ctx(struct cache_ext_evicted_ctx *ctx, u32 index, u64 generation);
 
 // NOTE: For now, tie the registry lifetime to the struct_ops lifetime.
 // Release all the data structures when the struct_ops is released.

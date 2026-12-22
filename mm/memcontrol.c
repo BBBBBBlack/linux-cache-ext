@@ -383,24 +383,30 @@ void valid_folios_add(struct folio *folio) {
 }
 
 /*
- * Delete a folio from the valid folio hash table. If the folio is not in the
- * hash table, do nothing.
+ * Retire a folio's node under the registry lock. On success, leave its
+ * lifecycle-list cleanup and the matching RCU unlock to finish.
  */
-void valid_folios_del(struct folio *folio) {
+void valid_folios_del_begin(struct folio *folio,
+			  struct cache_ext_delete_ctx *ctx)
+{
 	struct cache_ext_list_node *node;
 	struct cache_ext_ds_registry *registry;
-	unsigned long reg_flags, flags;
+	unsigned long reg_flags;
 
+	ctx->node = NULL;
+	ctx->registry = NULL;
 	if (!folio)
 		return;
 
 	/* A detach can clear/free the node between the pointer load and lock.
 	 * kfree_rcu protects this independent deletion path, not just callbacks.
+	 * On success this read-side section extends through finish, including
+	 * the interval after xa_lock/inode lock are dropped.
 	 */
-	guard(rcu)();
+	rcu_read_lock();
 	node = READ_ONCE(folio->cache_ext_node);
 	if (!node)
-		return;
+		goto out_rcu;
 
 	registry = cache_ext_ds_registry_from_folio(folio);
 
@@ -408,7 +414,7 @@ void valid_folios_del(struct folio *folio) {
 	reg_flags = cache_ext_ds_registry_write_lock(folio);
 	if (READ_ONCE(folio->cache_ext_node) != node) {
 		cache_ext_ds_registry_write_unlock(folio, reg_flags);
-		return;
+		goto out_rcu;
 	}
 	cache_ext_list_node_mark_removed(node);
 	if (READ_ONCE(folio->cache_ext_node) == node)
@@ -418,6 +424,25 @@ void valid_folios_del(struct folio *folio) {
 		list_del_init(&node->node);
 	cache_ext_ds_registry_write_unlock(folio, reg_flags);
 
+	ctx->node = node;
+	ctx->registry = registry;
+	return;
+
+out_rcu:
+	rcu_read_unlock();
+}
+
+void valid_folios_del_finish(struct cache_ext_delete_ctx *ctx)
+{
+	struct cache_ext_list_node *node = ctx->node;
+	struct cache_ext_ds_registry *registry = ctx->registry;
+	unsigned long flags;
+
+	if (!node)
+		return;
+
+	/* Detach may already have unlinked this node and scheduled kfree_rcu.
+	 * begin's continuous RCU section keeps node/list links alive here. */
 	spin_lock_irqsave(&registry->all_nodes_lock, flags);
 	if (!list_empty(&node->all_node)) {
 		list_del_init(&node->all_node);
@@ -425,7 +450,18 @@ void valid_folios_del(struct folio *folio) {
 	}
 	spin_unlock_irqrestore(&registry->all_nodes_lock, flags);
 
-	cache_ext_list_node_free(node);
+	cache_ext_list_node_free_removed(node);
+	ctx->node = NULL;
+	ctx->registry = NULL;
+	rcu_read_unlock();
+}
+
+void valid_folios_del(struct folio *folio)
+{
+	struct cache_ext_delete_ctx ctx;
+
+	valid_folios_del_begin(folio, &ctx);
+	valid_folios_del_finish(&ctx);
 }
 
 void valid_folios_clear_list(struct valid_folios_set *valid_folios_set) {

@@ -1504,6 +1504,7 @@ static int __remove_mapping(struct address_space* mapping, struct folio* folio,
   }
   else
   {
+    struct cache_ext_delete_ctx delete_ctx;
     void (*free_folio)(struct folio*);
 
     free_folio = mapping->a_ops->free_folio;
@@ -1526,11 +1527,17 @@ static int __remove_mapping(struct address_space* mapping, struct folio* folio,
     if (reclaimed && folio_is_file_lru(folio) &&
         !mapping_exiting(mapping) && !dax_mapping(mapping))
       shadow = workingset_eviction(folio, target_memcg);
-    __filemap_remove_folio(folio, shadow);
+    __filemap_remove_folio_begin(folio, shadow, &delete_ctx);
     xa_unlock_irq(&mapping->i_pages);
     if (mapping_shrinkable(mapping))
       inode_add_lru(mapping->host);
     spin_unlock(&mapping->host->i_lock);
+
+    /* Native ownership and memcg charge still keep folio/registry alive.
+     * Refcount is frozen at zero: do not acquire/drop an extra folio ref.
+     * End the node's RCU protection before a possibly sleeping FS callback.
+     */
+    valid_folios_del_finish(&delete_ctx);
 
     if (free_folio)
       free_folio(folio);
@@ -6713,7 +6720,12 @@ static void lru_gen_shrink_node(struct pglist_data* pgdat, struct scan_control* 
  * cache_ext *************************************************************
  *****************************************************************************/
 
-static bool cache_ext_isolate_folio(struct folio* folio)
+/* Caller owns an ordinary candidate pin: its folio reference keeps this folio
+ * alive and its node pin excludes migration rebinding through isolation.
+ * Success transfers that existing reference to the native reclaim list;
+ * failure leaves it with the caller for a full node_unpin().
+ */
+static bool cache_ext_isolate_pinned_folio(struct folio* folio)
 {
   struct lruvec* lruvec;
   enum lru_list lru;
@@ -6724,18 +6736,10 @@ static bool cache_ext_isolate_folio(struct folio* folio)
     return false;
   }
 
-  /* raced with release_pages() */
-  if (!folio_try_get(folio))
-  {
-    pr_debug("cache_ext: Failed to isolate because try_get failed\n");
-    return false;
-  }
-
   /* raced with another isolation */
   if (!folio_test_clear_lru(folio))
   {
     pr_debug("cache_ext: Failed to isolate because clear_lru failed\n");
-    folio_put(folio);
     return false;
   }
 
@@ -6843,13 +6847,17 @@ static noinline unsigned long __cache_ext_isolate_and_reclaim(struct lruvec* lru
       }
       nr_pages = folio_nr_pages(trusted_folio_ptr);
       stats->count[CACHE_EXT_RECLAIM_returned_pages] += nr_pages;
-      if (!cache_ext_isolate_folio(trusted_folio_ptr))
+      if (!cache_ext_isolate_pinned_folio(trusted_folio_ptr))
       {
         pr_debug("cache_ext: Failed to isolate folio: %p\n", trusted_folio_ptr);
         cache_ext_list_node_unpin(pinned_node);
         continue;
       }
-      cache_ext_list_node_unpin(pinned_node);
+      /* PG_lru ownership and LRU removal succeeded. Hand the candidate's
+       * existing folio ref to reclaim; return only its node pin. All pins,
+       * including duplicate/failed candidates, are drained before shrink.
+       */
+      cache_ext_list_node_unpin_for_reclaim(pinned_node);
       batch_taken_pages += nr_pages;
       if (folio_is_file_lru(trusted_folio_ptr))
         batch_file_taken_pages += nr_pages;

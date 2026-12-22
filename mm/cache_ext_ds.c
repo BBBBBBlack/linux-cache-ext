@@ -102,16 +102,21 @@ struct cache_ext_list_node* cache_ext_list_node_alloc(struct folio* folio)
   return node;
 }
 
-void cache_ext_list_node_free(struct cache_ext_list_node* node)
+void cache_ext_list_node_free_removed(struct cache_ext_list_node* node)
 {
-  if (!node)
-    return;
-  cache_ext_list_node_mark_removed(node);
   if (atomic_read(&node->pin_count) > 0)
     return;
 
   if (cache_ext_list_node_try_mark_freed(node))
     kfree_rcu(node, rcu);
+}
+
+void cache_ext_list_node_free(struct cache_ext_list_node* node)
+{
+  if (!node)
+    return;
+  cache_ext_list_node_mark_removed(node);
+  cache_ext_list_node_free_removed(node);
 }
 
 bool cache_ext_list_node_try_pin(struct cache_ext_list_node* node)
@@ -131,6 +136,15 @@ bool cache_ext_list_node_try_pin(struct cache_ext_list_node* node)
   return true;
 }
 
+/* Common final-pin arbitration. Callers must not touch node after this. */
+static __always_inline void cache_ext_list_node_put_pin(struct cache_ext_list_node* node)
+{
+  if (atomic_dec_and_test(&node->pin_count) &&
+      cache_ext_list_node_removed(node) &&
+      cache_ext_list_node_try_mark_freed(node))
+    kfree_rcu(node, rcu);
+}
+
 void cache_ext_list_node_unpin(struct cache_ext_list_node* node)
 {
   if (!node)
@@ -139,10 +153,16 @@ void cache_ext_list_node_unpin(struct cache_ext_list_node* node)
   if (node->folio)
     folio_put(node->folio);
 
-  if (atomic_dec_and_test(&node->pin_count) &&
-      cache_ext_list_node_removed(node) &&
-      cache_ext_list_node_try_mark_freed(node))
-    kfree_rcu(node, rcu);
+  cache_ext_list_node_put_pin(node);
+}
+
+void cache_ext_list_node_unpin_for_reclaim(struct cache_ext_list_node* node)
+{
+  /* The successful isolator now owns the try_pin folio reference. Dropping
+   * it here would leave reclaim without its isolation reference. Migration
+   * could not rebind node->folio while this candidate pin was outstanding.
+   */
+  cache_ext_list_node_put_pin(node);
 }
 
 /* Exported native migration helpers also have callers outside
@@ -1776,7 +1796,7 @@ void cache_ext_ds_registry_del_all(struct mem_cgroup* memcg)
       list_del_init(&node->node);
     list_del_init(&node->all_node);
     atomic64_dec(&registry->nr_nodes);
-    cache_ext_list_node_free(node);
+    cache_ext_list_node_free_removed(node);
   }
   spin_unlock(&registry->all_nodes_lock);
 

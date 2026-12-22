@@ -8,11 +8,16 @@
  * Index 0 is NULL; slots 1..capacity are preallocated. Full keys, no fingerprint
  * approximation. Duplicate record = a new eviction event, refreshed to tail.
  */
+/* Slot indices must be below this bit; bucket indices below it as well.
+ * hash_prev is a predecessor slot, or HEAD | bucket for a bucket head.
+ * The head marker also represents bucket 0 without colliding with NULL.
+ */
+#define CE_GHOST_HASH_HEAD (1U << 31)
+
 struct ce_ghost_slot {
 	u64 key0, key1;
 	u32 hash_prev, hash_next;
 	u32 prev, next;
-	u32 bucket;
 };
 
 struct ce_ghost_fifo {
@@ -50,10 +55,11 @@ static inline void ce_ghost_unlink_hash(struct ce_ghost_fifo *q, u32 i)
 {
 	struct ce_ghost_slot *s = &q->slots[i];
 
-	if (s->hash_prev)
-		q->slots[s->hash_prev].hash_next = s->hash_next;
+	if (s->hash_prev & CE_GHOST_HASH_HEAD)
+		q->buckets[s->hash_prev & ~CE_GHOST_HASH_HEAD] = s->hash_next;
 	else
-		q->buckets[s->bucket] = s->hash_next;
+		q->slots[s->hash_prev].hash_next = s->hash_next;
+	/* The successor inherits either the predecessor slot or head marker. */
 	if (s->hash_next)
 		q->slots[s->hash_next].hash_prev = s->hash_prev;
 }
@@ -93,8 +99,7 @@ static inline int ce_ghost_record(struct ce_ghost_fifo *q, u32 bucket,
 	s = &q->slots[i];
 	s->key0 = key0;
 	s->key1 = key1;
-	s->bucket = bucket;
-	s->hash_prev = 0;
+	s->hash_prev = CE_GHOST_HASH_HEAD | bucket;
 	s->hash_next = q->buckets[bucket];
 	if (s->hash_next)
 		q->slots[s->hash_next].hash_prev = i;

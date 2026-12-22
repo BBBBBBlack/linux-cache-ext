@@ -216,7 +216,9 @@ static void filemap_unaccount_folio(struct address_space *mapping,
  * sure the page is locked and that nobody else uses it - or that usage
  * is safe.  The caller must hold the i_pages lock.
  */
-void __filemap_remove_folio(struct folio *folio, void *shadow)
+static __always_inline void
+__filemap_remove_folio_impl(struct folio *folio, void *shadow,
+			   struct cache_ext_delete_ctx *ctx)
 {
 	struct address_space *mapping = folio->mapping;
 	struct mem_cgroup *memcg = folio_memcg(folio);
@@ -233,11 +235,28 @@ void __filemap_remove_folio(struct folio *folio, void *shadow)
 		srcu_read_unlock(&cache_ext_srcu, cache_ext_idx);
 	}
 
-	if (memcg && memcg->cache_ext_valid)
-		valid_folios_del(folio);
+	if (memcg && memcg->cache_ext_valid) {
+		if (ctx)
+			valid_folios_del_begin(folio, ctx);
+		else
+			valid_folios_del(folio);
+	}
 	trace_mm_filemap_delete_from_page_cache(folio);
 	filemap_unaccount_folio(mapping, folio);
 	page_cache_delete(mapping, folio, shadow);
+}
+
+void __filemap_remove_folio(struct folio *folio, void *shadow)
+{
+	/* Preserve immediate cleanup for truncate, split and other callers. */
+	__filemap_remove_folio_impl(folio, shadow, NULL);
+}
+
+void __filemap_remove_folio_begin(struct folio *folio, void *shadow,
+				struct cache_ext_delete_ctx *ctx)
+{
+	*ctx = (struct cache_ext_delete_ctx) { };
+	__filemap_remove_folio_impl(folio, shadow, ctx);
 }
 
 void filemap_free_folio(struct address_space *mapping, struct folio *folio)
@@ -265,16 +284,21 @@ void filemap_free_folio(struct address_space *mapping, struct folio *folio)
 void filemap_remove_folio(struct folio *folio)
 {
 	struct address_space *mapping = folio->mapping;
+	struct cache_ext_delete_ctx delete_ctx;
 
 	BUG_ON(!folio_test_locked(folio));
 	spin_lock(&mapping->host->i_lock);
 	xa_lock_irq(&mapping->i_pages);
-	__filemap_remove_folio(folio, NULL);
+	__filemap_remove_folio_begin(folio, NULL, &delete_ctx);
 	xa_unlock_irq(&mapping->i_pages);
 	if (mapping_shrinkable(mapping))
 		inode_add_lru(mapping->host);
 	spin_unlock(&mapping->host->i_lock);
 
+	/* Finish node retirement while the caller still owns the folio and its
+	 * memcg charge. End RCU before the filesystem callback and ref drop.
+	 */
+	valid_folios_del_finish(&delete_ctx);
 	filemap_free_folio(mapping, folio);
 }
 
